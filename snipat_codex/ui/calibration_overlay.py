@@ -21,12 +21,14 @@ class ButtonCalibrationDialog(QDialog):
         adapter: PlatformAdapter,
         codex_exe: str,
         desktop_app_exe: str,
+        desktop_app_aumid: str = "",
         parent=None,
     ) -> None:
         super().__init__(parent)
         self._adapter = adapter
         self._codex_exe = codex_exe
         self._desktop_app_exe = desktop_app_exe
+        self._desktop_app_aumid = desktop_app_aumid
         self._seconds_left = 4
 
         self.setWindowTitle("拾取 Start / 恢复目标 按钮位置")
@@ -83,7 +85,11 @@ class ButtonCalibrationDialog(QDialog):
     def _begin_countdown(self) -> None:
         self.start_btn.setEnabled(False)
         self._seconds_left = 4
-        woke, msg = self._adapter.wake_codex_window(self._codex_exe, self._desktop_app_exe)
+        woke, msg = self._adapter.wake_codex_window(
+            self._codex_exe,
+            self._desktop_app_exe,
+            self._desktop_app_aumid,
+        )
         if not woke:
             self.status_lbl.setText(f"⚠️ {msg}，请手动点开 Codex 窗口后再试。")
             self.start_btn.setEnabled(True)

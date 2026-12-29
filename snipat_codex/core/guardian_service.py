@@ -1,4 +1,4 @@
-"""后台守护协调器：整合 Goal 监控、人工操作邮件告警、额度重置倒计时与三重自动恢复。"""
+"""后台守护协调器：整合 Goal 监控、按会话白名单过滤、人工操作邮件告警、额度重置倒计时与三重自动恢复。"""
 
 from __future__ import annotations
 
@@ -26,8 +26,23 @@ from snipat_codex.platform_adapters import get_platform_adapter
 from snipat_codex.platform_adapters.base import PlatformAdapter
 
 
+def filter_watched_goals(goals: list[GoalSnapshot], config: AppConfig) -> list[GoalSnapshot]:
+    """根据用户设置的守护范围筛选允许监测与自动续跑的 Goal。
+
+    - watch_mode == 'selected'（安全默认）：仅处理用户明确勾选在 watched_thread_ids 里的会话，
+      未勾选会话彻底忽略（既不发邮件提醒，也绝不主动点击或恢复）。
+    - watch_mode == 'all'：监测全部会话（但手动暂停 paused 会话依然绝不会被自动启动）。
+    """
+    if config.watch_mode == "all":
+        return list(goals)
+    watched_set = set(config.watched_thread_ids or [])
+    if not watched_set:
+        return []
+    return [g for g in goals if g.thread_id in watched_set]
+
+
 class QuotaResumeCoordinator:
-    """纯逻辑层：处理 usage_limited 额度核验、倒计时与三重自动续跑状态机（便于单元测试）。"""
+    """纯逻辑层：处理 usage_limited 额度核验、本地只读兜底、倒计时与三重自动续跑状态机。"""
 
     def __init__(
         self,
@@ -35,6 +50,7 @@ class QuotaResumeCoordinator:
         db_reader: CodexDatabaseReader,
         rpc_client: CodexRpcClient,
         platform_adapter: PlatformAdapter,
+        codex_exe_runnable: bool = True,
         verify_wait_seconds: float = 4.5,
         retry_cooldown_seconds: float = 90.0,
         quota_poll_interval_seconds: float = 60.0,
@@ -43,6 +59,7 @@ class QuotaResumeCoordinator:
         self.db_reader = db_reader
         self.rpc_client = rpc_client
         self.platform_adapter = platform_adapter
+        self.codex_exe_runnable = codex_exe_runnable
         self.verify_wait_seconds = verify_wait_seconds
         self.retry_cooldown_seconds = retry_cooldown_seconds
         self.quota_poll_interval_seconds = quota_poll_interval_seconds
@@ -69,7 +86,26 @@ class QuotaResumeCoordinator:
         if not force and not passed_reset and (ts - self._last_quota_fetch_ts) < self.quota_poll_interval_seconds:
             return self.latest_quota
 
-        quota = self.rpc_client.read_rate_limits()
+        quota: Optional[QuotaSnapshot] = None
+        if self.codex_exe_runnable:
+            quota = self.rpc_client.read_rate_limits()
+
+        # 若 codex.exe 受 WindowsApps 权限限制不可执行或返回错误，无缝降级为纯本地日志只读解析
+        if quota is None or quota.raw_error:
+            local_fallback = (
+                self.db_reader.read_local_quota_fallback()
+                if hasattr(self.db_reader, "read_local_quota_fallback")
+                else None
+            )
+            if local_fallback is not None:
+                quota = local_fallback
+            elif not self.codex_exe_runnable:
+                quota = QuotaSnapshot(
+                    allowed=True,
+                    plan_type="local-readonly",
+                    checked_at=ts,
+                )
+
         self._last_quota_fetch_ts = ts
         if quota is not None:
             self.latest_quota = quota
@@ -89,10 +125,11 @@ class QuotaResumeCoordinator:
         if config.resume.calibrated_rel_x is not None and config.resume.calibrated_rel_y is not None:
             calibrated = (config.resume.calibrated_rel_x, config.resume.calibrated_rel_y)
 
-        self._log(f"开始为 Goal「{goal.display_name}」执行自动点击 Start / 恢复目标…")
+        self._log(f"开始为已勾选的 Goal「{goal.display_name}」执行自动点击 Start / 恢复目标…")
         ui_result = self.platform_adapter.click_goal_start_button(
-            codex_exe=env.codex_exe,
+            codex_exe=env.codex_exe if env.codex_exe_runnable else "",
             desktop_app_exe=env.desktop_app_exe,
+            desktop_app_aumid=env.desktop_app_aumid,
             calibrated_rel_pos=calibrated,
         )
 
@@ -106,7 +143,7 @@ class QuotaResumeCoordinator:
                 return ui_result
             self._log(
                 f"点击后 Goal 状态仍为 {refreshed.status.value if refreshed else '未知'}，"
-                f"{'准备启动官方协议兜底唤醒…' if config.resume.strategy == 'hybrid' else '当前为纯界面点击模式，等待下次重试。'}"
+                f"{'准备尝试官方协议兜底唤醒…' if (config.resume.strategy == 'hybrid' and env.codex_exe_runnable) else '等待下次重试。'}"
             )
         else:
             self._log(f"桌面按钮点击未命中：{ui_result.message}")
@@ -116,6 +153,16 @@ class QuotaResumeCoordinator:
                 success=False,
                 method="failed",
                 message=ui_result.message or "界面点击未使 Goal 恢复为 active",
+            )
+
+        if not env.codex_exe_runnable:
+            return ResumeAttemptResult(
+                success=False,
+                method="failed",
+                message=(
+                    f"{ui_result.message}；且本机 codex.exe 位于受限目录无法调用协议兜底，"
+                    "建议在「自动续跑与设置」做一次「3 秒拾取 Start 按钮位置」坐标校准。"
+                ),
             )
 
         # 第 3 级：官方协议保底唤醒
@@ -138,9 +185,13 @@ class QuotaResumeCoordinator:
         env: CodexEnvironment,
         now: Optional[float] = None,
     ) -> list[tuple[GoalSnapshot, ResumeAttemptResult]]:
-        """扫描所有 usage_limited 的 Goal，额度恢复后自动执行续跑。"""
+        """仅对已加入守护名单且状态为 usage_limited 的 Goal 在额度恢复后自动续跑。
+
+        注意：手动暂停（paused）的历史会话绝对不会被自动启动！
+        """
         ts = time.time() if now is None else now
-        limited_goals = [g for g in goals if g.status == GoalStatus.USAGE_LIMITED]
+        watched_goals = filter_watched_goals(goals, config)
+        limited_goals = [g for g in watched_goals if g.status == GoalStatus.USAGE_LIMITED]
         if not limited_goals or not config.resume.auto_resume_enabled:
             return []
 
@@ -158,12 +209,10 @@ class QuotaResumeCoordinator:
                 if quota.is_available_now:
                     should_resume = True
                 elif quota.next_reset_unix is not None and ts >= (quota.next_reset_unix + buffer_sec):
-                    # 刚到重置时间点，强制重新拉一次额度确认
                     quota = self.refresh_quota_if_needed(force=True, now=ts, buffer_seconds=buffer_sec)
                     if quota is not None and quota.is_available_now:
                         should_resume = True
             else:
-                # 若无法查询官方额度接口（如 API Key 模式），按 fallback_retry_minutes 周期尝试
                 fallback_gap = max(60.0, float(config.resume.fallback_retry_minutes) * 60.0)
                 if (ts - last_try) >= fallback_gap:
                     should_resume = True
@@ -179,12 +228,12 @@ class QuotaResumeCoordinator:
 class GuardianService(QObject):
     """运行在后台 QThread 的长期守护服务，通过 Qt Signal 安全更新界面。"""
 
-    goals_updated = Signal(list)  # list[GoalSnapshot]
-    quota_updated = Signal(object)  # Optional[QuotaSnapshot]
-    env_updated = Signal(object)  # CodexEnvironment
+    goals_updated = Signal(list)
+    quota_updated = Signal(object)
+    env_updated = Signal(object)
     log_message = Signal(str)
-    tray_notify = Signal(str, str, str)  # title, message, level("info"|"warn"|"alert")
-    manual_resume_finished = Signal(str, bool, str)  # thread_id, ok, msg
+    tray_notify = Signal(str, str, str)
+    manual_resume_finished = Signal(str, bool, str)
 
     def __init__(self, config: AppConfig) -> None:
         super().__init__()
@@ -205,6 +254,7 @@ class GuardianService(QObject):
             db_reader=self._db_reader,
             rpc_client=self._rpc,
             platform_adapter=self._adapter,
+            codex_exe_runnable=self._env.codex_exe_runnable,
             log_fn=self._emit_log,
         )
         self._thread: Optional[QThread] = None
@@ -228,6 +278,7 @@ class GuardianService(QObject):
         self._rpc = CodexRpcClient(self._env.codex_exe)
         self._resumer.db_reader = self._db_reader
         self._resumer.rpc_client = self._rpc
+        self._resumer.codex_exe_runnable = self._env.codex_exe_runnable
         self._detector.update_settings(
             debounce_seconds=config.human_debounce_seconds,
             repeat_remind_minutes=config.email.repeat_remind_minutes,
@@ -259,8 +310,9 @@ class GuardianService(QObject):
             self._thread = None
 
     def _loop(self) -> None:
+        mode_desc = "官方接口模式" if self._env.codex_exe_runnable else "本地只读兼容模式（已绕过 WindowsApps 权限限制）"
         self._emit_log(
-            f"守护引擎已启动（电脑：{self._env.detected_machine_name}，Codex 数据目录：{self._env.codex_home}）"
+            f"守护引擎已启动（电脑：{self._env.detected_machine_name}，模式：{mode_desc}，数据目录：{self._env.codex_home}）"
         )
         self.env_updated.emit(self._env)
         last_quota_bg_ts = 0.0
@@ -270,7 +322,6 @@ class GuardianService(QObject):
             now = time.time()
             poll_interval = max(2, int(self._config.poll_interval_seconds))
 
-            # 处理用户点击的“立即尝试恢复”指令
             while self._manual_resume_queue:
                 tid = self._manual_resume_queue.pop(0)
                 goal = self._db_reader.read_goal_by_thread(tid)
@@ -288,8 +339,8 @@ class GuardianService(QObject):
                     goals = self._db_reader.read_all_goals()
                     self.goals_updated.emit(goals)
 
-                    # 定期刷新顶部额度展示（每 90 秒，或存在 usage_limited 时由 resumer 精准调度）
-                    has_limited = any(g.status == GoalStatus.USAGE_LIMITED for g in goals)
+                    watched = filter_watched_goals(goals, self._config)
+                    has_limited = any(g.status == GoalStatus.USAGE_LIMITED for g in watched)
                     if (now - last_quota_bg_ts) >= 90.0 or (has_limited and self._resumer.latest_quota is None):
                         quota = self._resumer.refresh_quota_if_needed(
                             force=(self._resumer.latest_quota is None),
@@ -307,9 +358,11 @@ class GuardianService(QObject):
             time.sleep(0.35)
 
     def _handle_monitoring_cycle(self, goals: list[GoalSnapshot], now: float) -> None:
-        # 1. 检测人工介入 / 可选通知事件
+        # 严格只对用户勾选（或全量模式）的会话执行人工介入告警和自动续跑
+        watched_goals = filter_watched_goals(goals, self._config)
+
         triggers = self._detector.evaluate(
-            goals,
+            watched_goals,
             notify_human=self._config.email.notify_on_human_action,
             notify_quota=self._config.email.notify_on_quota_events,
             notify_complete=self._config.email.notify_on_complete,
@@ -336,7 +389,6 @@ class GuardianService(QObject):
             else:
                 self._emit_log("提示：邮件提醒开关尚未开启，已在系统托盘弹窗提醒（如需发邮件请在「邮箱提醒」页开启）。")
 
-        # 2. 检查 usage_limited 并自动恢复
         resume_events = self._resumer.check_and_resume_usage_limited(
             goals,
             config=self._config,

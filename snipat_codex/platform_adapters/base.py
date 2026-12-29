@@ -13,7 +13,12 @@ class PlatformAdapter:
     def is_workstation_locked(self) -> bool:
         return False
 
-    def wake_codex_window(self, codex_exe: str = "", desktop_app_exe: str = "") -> tuple[bool, str]:
+    def wake_codex_window(
+        self,
+        codex_exe: str = "",
+        desktop_app_exe: str = "",
+        desktop_app_aumid: str = "",
+    ) -> tuple[bool, str]:
         return False, "当前操作系统暂未实现窗口自动唤醒适配器"
 
     def get_codex_window_rect(self) -> Optional[tuple[int, int, int, int]]:
@@ -24,6 +29,7 @@ class PlatformAdapter:
         *,
         codex_exe: str = "",
         desktop_app_exe: str = "",
+        desktop_app_aumid: str = "",
         calibrated_rel_pos: Optional[tuple[float, float]] = None,
     ) -> ResumeAttemptResult:
         return ResumeAttemptResult(

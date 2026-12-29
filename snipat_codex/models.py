@@ -161,6 +161,8 @@ class CodexEnvironment:
     desktop_app_exe: str
     goals_db_exists: bool
     detected_machine_name: str
+    codex_exe_runnable: bool = False
+    desktop_app_aumid: str = ""
 
 
 @dataclass
@@ -208,6 +210,9 @@ class AppConfig:
     """应用总配置。"""
 
     monitoring_enabled: bool = True
+    watch_mode: str = "selected"  # "selected" (仅守护手动勾选的会话，安全默认) / "all" (自动守护全部活跃会话)
+    watched_thread_ids: list[str] = field(default_factory=list)
+    hide_inactive_goals: bool = False
     poll_interval_seconds: int = 4
     human_debounce_seconds: int = 6
     minimize_to_tray_on_close: bool = True

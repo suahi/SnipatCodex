@@ -5,8 +5,9 @@ from __future__ import annotations
 import unittest
 from typing import Optional
 
+from snipat_codex.core.codex_db import _parse_try_again_time
 from snipat_codex.core.codex_rpc import parse_rate_limits_result
-from snipat_codex.core.guardian_service import QuotaResumeCoordinator
+from snipat_codex.core.guardian_service import QuotaResumeCoordinator, filter_watched_goals
 from snipat_codex.models import (
     AppConfig,
     CodexEnvironment,
@@ -100,7 +101,8 @@ class TestQuotaResumer(unittest.TestCase):
         )
         goal = GoalSnapshot(thread_id="t1", goal_id="g1", objective="demo", status=GoalStatus.USAGE_LIMITED)
         cfg = AppConfig()
-        env = CodexEnvironment("C:/mock/.codex", "C:/mock/codex.exe", "", True, "PC1")
+        cfg.watched_thread_ids = ["t1"]
+        env = CodexEnvironment("C:/mock/.codex", "C:/mock/codex.exe", "", True, "PC1", codex_exe_runnable=True)
 
         # 1. 重置时间未到（1500 < 2015），不应点击
         res1 = coord.check_and_resume_usage_limited([goal], config=cfg, env=env, now=1500.0)
@@ -137,8 +139,9 @@ class TestQuotaResumer(unittest.TestCase):
         )
         goal = GoalSnapshot(thread_id="t2", goal_id="g2", objective="demo", status=GoalStatus.USAGE_LIMITED)
         cfg = AppConfig()
+        cfg.watched_thread_ids = ["t2"]
         cfg.resume.strategy = "hybrid"
-        env = CodexEnvironment("C:/mock/.codex", "C:/mock/codex.exe", "", True, "PC1")
+        env = CodexEnvironment("C:/mock/.codex", "C:/mock/codex.exe", "", True, "PC1", codex_exe_runnable=True)
 
         res = coord.check_and_resume_usage_limited([goal], config=cfg, env=env, now=2100.0)
         self.assertEqual(len(res), 1)
@@ -149,6 +152,41 @@ class TestQuotaResumer(unittest.TestCase):
         # 冷却期内不重复触发
         res_cool = coord.check_and_resume_usage_limited([goal], config=cfg, env=env, now=2120.0)
         self.assertEqual(res_cool, [])
+
+    def test_unwatched_or_paused_goals_are_never_auto_resumed(self) -> None:
+        db = _FakeDb(GoalStatus.USAGE_LIMITED)
+        recovered_quota = QuotaSnapshot(
+            allowed=True,
+            primary=RateLimitWindow(used_percent=0.0, window_minutes=300, resets_at_unix=5000),
+            checked_at=2100.0,
+        )
+        rpc = _FakeRpc(recovered_quota, protocol_ok=True, db=db)
+        adapter = _FakeAdapter(click_ok=True, flip_db_on_click=db)
+        coord = QuotaResumeCoordinator(
+            db_reader=db,  # type: ignore[arg-type]
+            rpc_client=rpc,  # type: ignore[arg-type]
+            platform_adapter=adapter,
+            verify_wait_seconds=0.0,
+        )
+        unwatched_limited = GoalSnapshot(thread_id="t-unwatched", goal_id="g3", objective="skip", status=GoalStatus.USAGE_LIMITED)
+        watched_paused = GoalSnapshot(thread_id="t-paused", goal_id="g4", objective="paused", status=GoalStatus.PAUSED)
+        cfg = AppConfig()
+        cfg.watch_mode = "selected"
+        cfg.watched_thread_ids = ["t-paused"]
+        env = CodexEnvironment("C:/mock/.codex", "", "", True, "PC1", codex_exe_runnable=False)
+
+        filtered = filter_watched_goals([unwatched_limited, watched_paused], cfg)
+        self.assertEqual([g.thread_id for g in filtered], ["t-paused"])
+
+        res = coord.check_and_resume_usage_limited([unwatched_limited, watched_paused], config=cfg, env=env, now=2100.0)
+        self.assertEqual(res, [])
+        self.assertEqual(adapter.click_calls, 0)
+        self.assertEqual(rpc.protocol_calls, 0)
+
+    def test_parse_try_again_time_from_local_error(self) -> None:
+        ts = _parse_try_again_time("You’ve hit your usage limit... or try again at 3:01 PM.", ref_unix=1798520000.0)
+        self.assertIsNotNone(ts)
+        self.assertGreater(ts or 0, 1798520000)
 
 
 if __name__ == "__main__":

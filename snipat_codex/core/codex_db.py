@@ -6,14 +6,17 @@
 
 from __future__ import annotations
 
+import glob
 import json
+import re
 import sqlite3
 import time
 from contextlib import closing
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
 
-from snipat_codex.models import GoalSnapshot, GoalStatus, PendingHumanAction
+from snipat_codex.models import GoalSnapshot, GoalStatus, PendingHumanAction, QuotaSnapshot, RateLimitWindow
 
 
 def _open_readonly(db_path: Path) -> Optional[sqlite3.Connection]:
@@ -348,3 +351,130 @@ class CodexDatabaseReader:
             if g.thread_id == thread_id:
                 return g
         return None
+
+    def read_local_quota_fallback(self) -> Optional[QuotaSnapshot]:
+        """纯本地只读额度兜底（无需运行 codex.exe，彻底规避 WindowsApps WinError 5）。
+
+        1. 读取 ~/.codex/sessions/**/*.jsonl 最新 token_count.rate_limits；
+        2. 若最新会话出现 usageLimitExceeded，结合 error_json 的提示时间补齐 resets_at。
+        """
+        best_snap: Optional[QuotaSnapshot] = None
+        sessions_dir = self.codex_home / "sessions"
+        if sessions_dir.exists():
+            try:
+                files = sorted(
+                    glob.glob(str(sessions_dir / "**" / "*.jsonl"), recursive=True),
+                    key=lambda p: Path(p).stat().st_mtime,
+                    reverse=True,
+                )
+                for fp in files[:8]:
+                    try:
+                        with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                            lines = f.readlines()[-250:]
+                        for line in reversed(lines):
+                            if '"rate_limits"' not in line:
+                                continue
+                            obj = json.loads(line)
+                            rl = (obj.get("payload") or {}).get("rate_limits")
+                            if not isinstance(rl, dict):
+                                continue
+                            primary_raw = rl.get("primary")
+                            secondary_raw = rl.get("secondary")
+                            primary = None
+                            secondary = None
+                            if isinstance(primary_raw, dict) and primary_raw.get("used_percent") is not None:
+                                primary = RateLimitWindow(
+                                    used_percent=float(primary_raw["used_percent"]),
+                                    window_minutes=int(primary_raw.get("window_minutes") or 300),
+                                    resets_at_unix=int(primary_raw["resets_at"]) if primary_raw.get("resets_at") else None,
+                                )
+                            if isinstance(secondary_raw, dict) and secondary_raw.get("used_percent") is not None:
+                                secondary = RateLimitWindow(
+                                    used_percent=float(secondary_raw["used_percent"]),
+                                    window_minutes=int(secondary_raw.get("window_minutes") or 10080),
+                                    resets_at_unix=int(secondary_raw["resets_at"]) if secondary_raw.get("resets_at") else None,
+                                )
+                            if primary or secondary:
+                                now_ts = time.time()
+                                # 若历史日志中的 resets_at 已经过期，则说明当时那轮窗口已重置
+                                p_blocked = bool(
+                                    primary
+                                    and primary.used_percent >= 100.0
+                                    and (primary.resets_at_unix is None or primary.resets_at_unix > now_ts)
+                                )
+                                s_blocked = bool(
+                                    secondary
+                                    and secondary.used_percent >= 100.0
+                                    and (secondary.resets_at_unix is None or secondary.resets_at_unix > now_ts)
+                                )
+                                allowed = not (p_blocked or s_blocked)
+                                best_snap = QuotaSnapshot(
+                                    allowed=allowed,
+                                    primary=primary,
+                                    secondary=secondary,
+                                    plan_type=str(rl.get("plan_type") or "local-log"),
+                                    checked_at=now_ts,
+                                )
+                                break
+                    except Exception:
+                        continue
+                    if best_snap is not None:
+                        break
+            except Exception:
+                pass
+
+        # 补充检查 thread_history_1.sqlite 最近的 usageLimitExceeded 报错文案（如 "try again at 3:01 PM."）
+        hist_db = self.codex_home / "thread_history_1.sqlite"
+        try:
+            conn = _open_readonly(hist_db)
+            if conn is not None:
+                with closing(conn):
+                    row = conn.execute(
+                        """
+                        SELECT error_json, completed_at, started_at
+                        FROM thread_turns
+                        WHERE error_json IS NOT NULL AND error_json LIKE '%usageLimitExceeded%'
+                        ORDER BY COALESCE(completed_at, started_at, 0) DESC
+                        LIMIT 1
+                        """
+                    ).fetchone()
+                    if row and row[0]:
+                        err_obj = json.loads(row[0])
+                        msg = str(err_obj.get("message") or "")
+                        err_ts = float(row[1] or row[2] or 0)
+                        parsed_reset = _parse_try_again_time(msg, err_ts)
+                        if parsed_reset and parsed_reset > time.time():
+                            return QuotaSnapshot(
+                                allowed=False,
+                                primary=RateLimitWindow(
+                                    used_percent=100.0,
+                                    window_minutes=300,
+                                    resets_at_unix=parsed_reset,
+                                ),
+                                secondary=best_snap.secondary if best_snap else None,
+                                plan_type="local-error-log",
+                                checked_at=time.time(),
+                            )
+        except Exception:
+            pass
+
+        return best_snap
+
+
+def _parse_try_again_time(message: str, ref_unix: float) -> Optional[int]:
+    """从 Codex 报错文案解析类似 'try again at 3:01 PM' 的本地重置时间戳。"""
+    m = re.search(r"try again at\s+(\d{1,2}):(\d{2})\s*(AM|PM)", message, re.IGNORECASE)
+    if not m:
+        return None
+    hour = int(m.group(1))
+    minute = int(m.group(2))
+    ampm = m.group(3).upper()
+    if ampm == "PM" and hour != 12:
+        hour += 12
+    elif ampm == "AM" and hour == 12:
+        hour = 0
+    base_dt = datetime.fromtimestamp(ref_unix) if ref_unix > 1_000_000_000 else datetime.now()
+    cand = base_dt.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if cand < base_dt - timedelta(minutes=5):
+        cand += timedelta(days=1)
+    return int(cand.timestamp())

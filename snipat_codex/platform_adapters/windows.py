@@ -250,7 +250,13 @@ class WindowsPlatformAdapter(PlatformAdapter):
                     return rect
         return None
 
-    def wake_codex_window(self, codex_exe: str = "", desktop_app_exe: str = "") -> tuple[bool, str]:
+    def wake_codex_window(
+        self,
+        codex_exe: str = "",
+        desktop_app_exe: str = "",
+        desktop_app_aumid: str = "",
+    ) -> tuple[bool, str]:
+        import os
         import win32gui  # type: ignore
 
         wins = _find_codex_desktop_hwnds()
@@ -261,16 +267,28 @@ class WindowsPlatformAdapter(PlatformAdapter):
                 time.sleep(0.5)
                 return True, f"已置顶 Codex 桌面窗口（{title or 'Codex'}）"
 
-        # 2. 窗口隐藏在托盘或尚未启动：优先用官方 codex.exe app 唤出
+        # 2. 窗口隐藏在托盘或尚未启动：优先使用无 WinError 5 风险的官方别名 / shell:AppsFolder 唤出
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-        if codex_exe and Path(codex_exe).exists():
+        launched = False
+        if desktop_app_exe and "program files\\windowsapps" not in desktop_app_exe.lower() and Path(desktop_app_exe).exists():
             try:
-                subprocess.Popen([codex_exe, "app"], creationflags=creationflags)
+                os.startfile(desktop_app_exe)  # type: ignore[attr-defined]
+                launched = True
             except Exception:
                 pass
-        elif desktop_app_exe and Path(desktop_app_exe).exists():
+        if not launched and desktop_app_aumid:
             try:
-                subprocess.Popen([desktop_app_exe])
+                subprocess.Popen(
+                    ["explorer.exe", f"shell:AppsFolder\\{desktop_app_aumid}"],
+                    creationflags=creationflags,
+                )
+                launched = True
+            except Exception:
+                pass
+        if not launched and codex_exe and "program files\\windowsapps" not in codex_exe.lower() and Path(codex_exe).exists():
+            try:
+                subprocess.Popen([codex_exe, "app"], creationflags=creationflags)
+                launched = True
             except Exception:
                 pass
 
@@ -299,6 +317,7 @@ class WindowsPlatformAdapter(PlatformAdapter):
         *,
         codex_exe: str = "",
         desktop_app_exe: str = "",
+        desktop_app_aumid: str = "",
         calibrated_rel_pos: Optional[tuple[float, float]] = None,
     ) -> ResumeAttemptResult:
         if self.is_workstation_locked():
@@ -308,7 +327,11 @@ class WindowsPlatformAdapter(PlatformAdapter):
                 message="检测到 Windows 当前处于锁屏状态，桌面模拟点击被系统屏蔽，准备切换协议保底。",
             )
 
-        woke, wake_msg = self.wake_codex_window(codex_exe=codex_exe, desktop_app_exe=desktop_app_exe)
+        woke, wake_msg = self.wake_codex_window(
+            codex_exe=codex_exe,
+            desktop_app_exe=desktop_app_exe,
+            desktop_app_aumid=desktop_app_aumid,
+        )
         if not woke:
             return ResumeAttemptResult(success=False, method="failed", message=wake_msg)
 

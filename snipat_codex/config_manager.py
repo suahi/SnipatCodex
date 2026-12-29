@@ -67,7 +67,6 @@ def decrypt_secret(ciphertext: str) -> str:
         except Exception:
             return ""
     if not ciphertext.startswith("dpapi:"):
-        # 兼容旧版或手工填写的明文
         return ciphertext
     if sys.platform != "win32":
         return ""
@@ -141,12 +140,87 @@ class ConfigManager:
         tmp_path.replace(self.config_path)
 
 
-def _find_windows_codex_from_processes() -> tuple[str, str]:
-    """优先从当前运行中的 OpenAI.Codex 进程提取 codex.exe 与桌面端路径。"""
-    codex_exe = ""
-    desktop_exe = ""
+def _probe_codex_executable(exe_path: str) -> bool:
+    """实测能否无 [WinError 5] 拒绝访问错误地执行 codex.exe --version。"""
+    if not exe_path:
+        return False
+    p = Path(exe_path)
+    if not p.exists():
+        return False
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
+    try:
+        proc = subprocess.run(
+            [str(p), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=4.0,
+            creationflags=creationflags,
+        )
+        return proc.returncode == 0
+    except PermissionError:
+        return False
+    except OSError:
+        return False
+    except Exception:
+        return False
+
+
+def _collect_windows_codex_candidates() -> tuple[list[str], str, str]:
+    """按权限安全性从高到低收集本机所有 codex.exe 候选路径及桌面端启动入口。
+
+    优先非 WindowsApps 用户目录（避免 Windows MSIX 沙箱触发 [WinError 5] 拒绝访问）。
+    返回 (codex_exe_candidates, desktop_app_exe_or_alias, desktop_aumid)。
+    """
+    candidates: list[str] = []
+    desktop_alias = ""
+    desktop_aumid = ""
+
+    def _add(p: str | Path) -> None:
+        s = str(p).strip()
+        if s and s not in candidates and Path(s).exists():
+            candidates.append(s)
+
     if sys.platform != "win32":
-        return codex_exe, desktop_exe
+        w = shutil.which("codex")
+        if w:
+            _add(w)
+        return candidates, desktop_alias, desktop_aumid
+
+    local_app = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+
+    # 1. 最优先：用户目录官方安装版 %LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe（零权限限制）
+    _add(local_app / "Programs" / "OpenAI" / "Codex" / "bin" / "codex.exe")
+
+    # 2. PATH 中的 codex（排除受限的 Program Files\WindowsApps）
+    which_codex = shutil.which("codex")
+    if which_codex and "program files\\windowsapps" not in which_codex.lower():
+        _add(which_codex)
+
+    # 3. VS Code / Cursor 等扩展目录下的 codex.exe（用户完全可读写执行，绝不报 WinError 5）
+    for ext_root in (
+        Path.home() / ".vscode" / "extensions",
+        Path.home() / ".cursor" / "extensions",
+    ):
+        try:
+            for p in sorted(ext_root.glob("openai.chatgpt-*/bin/windows-x86_64/codex.exe"), reverse=True):
+                _add(p)
+        except Exception:
+            pass
+
+    # 4. 查找微软商店版 AppExecutionAlias（chatgpt-desktop.exe，用于无权限报错唤醒桌面窗口）
+    winapps_alias_root = local_app / "Microsoft" / "WindowsApps"
+    try:
+        for pkg_alias_dir in sorted(winapps_alias_root.glob("OpenAI.Codex_*"), reverse=True):
+            alias_exe = pkg_alias_dir / "chatgpt-desktop.exe"
+            if alias_exe.exists() and not desktop_alias:
+                desktop_alias = str(alias_exe)
+            # 从目录名提取 PackageFamilyName 拼出可靠 AUMID
+            if not desktop_aumid:
+                desktop_aumid = f"{pkg_alias_dir.name}!App"
+    except Exception:
+        pass
+
+    # 5. 最后兜底：运行中进程或 Program Files\WindowsApps（部分电脑允许、部分电脑会 WinError 5，后面会实测过滤）
     try:
         import win32gui  # type: ignore
         import win32process  # type: ignore
@@ -168,127 +242,76 @@ def _find_windows_codex_from_processes() -> tuple[str, str]:
                 ctypes.windll.kernel32.CloseHandle(h)
 
         def _enum_cb(hwnd: int, _: object) -> None:
-            nonlocal codex_exe, desktop_exe
+            nonlocal desktop_alias
             _, pid = win32process.GetWindowThreadProcessId(hwnd)
             if pid in seen_pids:
                 return
             seen_pids.add(pid)
-            p = _query_path(pid)
-            if "OpenAI.Codex" in p:
-                path_obj = Path(p)
+            p_str = _query_path(pid)
+            if "OpenAI.Codex" in p_str:
+                path_obj = Path(p_str)
                 if path_obj.name.lower() in ("chatgpt.exe", "codex.exe") and path_obj.parent.name.lower() == "app":
-                    desktop_exe = str(path_obj)
-                    candidate = path_obj.parent / "resources" / "codex.exe"
-                    if candidate.exists():
-                        codex_exe = str(candidate)
+                    if not desktop_alias:
+                        desktop_alias = str(path_obj)
+                    _add(path_obj.parent / "resources" / "codex.exe")
 
         win32gui.EnumWindows(_enum_cb, None)
     except Exception:
         pass
-    return codex_exe, desktop_exe
 
-
-def _find_windows_codex_from_appx() -> tuple[str, str]:
-    """通过 Microsoft Store AppxPackage 或 WindowsApps 目录查找 OpenAI.Codex 安装路径。"""
-    codex_exe = ""
-    desktop_exe = ""
-    if sys.platform != "win32":
-        return codex_exe, desktop_exe
-
-    # 方式 1：扫描 WindowsApps 目录（无需起 PowerShell，速度最快）
     win_apps = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "WindowsApps"
     try:
-        candidates = sorted(win_apps.glob("OpenAI.Codex_*"), reverse=True)
-        for pkg in candidates:
-            c_exe = pkg / "app" / "resources" / "codex.exe"
-            d_exe = pkg / "app" / "Codex.exe"
-            c_gpt = pkg / "app" / "ChatGPT.exe"
-            if c_exe.exists() and not codex_exe:
-                codex_exe = str(c_exe)
-            if d_exe.exists() and not desktop_exe:
-                desktop_exe = str(d_exe)
-            elif c_gpt.exists() and not desktop_exe:
-                desktop_exe = str(c_gpt)
-            if codex_exe and desktop_exe:
-                return codex_exe, desktop_exe
-    except PermissionError:
-        pass
+        for pkg in sorted(win_apps.glob("OpenAI.Codex_*"), reverse=True):
+            _add(pkg / "app" / "resources" / "codex.exe")
+            if not desktop_alias:
+                for name in ("Codex.exe", "ChatGPT.exe"):
+                    cand = pkg / "app" / name
+                    if cand.exists():
+                        desktop_alias = str(cand)
+                        break
     except Exception:
         pass
 
-    # 方式 2：调用 PowerShell Get-AppxPackage（兼容 WindowsApps 无列目录权限的电脑）
-    try:
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        out = subprocess.check_output(
-            [
-                "powershell",
-                "-NoProfile",
-                "-Command",
-                "(Get-AppxPackage -Name 'OpenAI.Codex' | Select-Object -First 1).InstallLocation",
-            ],
-            text=True,
-            timeout=5,
-            creationflags=creationflags,
-            stderr=subprocess.DEVNULL,
-        ).strip()
-        if out:
-            pkg = Path(out)
-            c_exe = pkg / "app" / "resources" / "codex.exe"
-            d_exe = pkg / "app" / "Codex.exe"
-            c_gpt = pkg / "app" / "ChatGPT.exe"
-            if c_exe.exists():
-                codex_exe = str(c_exe)
-            if d_exe.exists():
-                desktop_exe = str(d_exe)
-            elif c_gpt.exists():
-                desktop_exe = str(c_gpt)
-    except Exception:
-        pass
-
-    return codex_exe, desktop_exe
+    return candidates, desktop_alias, desktop_aumid
 
 
 def discover_environment(
     custom_codex_home: str = "",
     custom_codex_exe: str = "",
 ) -> CodexEnvironment:
-    """自动识别当前电脑的 Codex 数据目录和可执行文件路径。"""
+    """自动识别当前电脑的 Codex 数据目录、实际可执行的 codex.exe 以及桌面端启动入口。"""
     if custom_codex_home and Path(custom_codex_home).exists():
         codex_home = Path(custom_codex_home)
     else:
         env_home = os.environ.get("CODEX_HOME", "").strip()
         codex_home = Path(env_home) if env_home else (Path.home() / ".codex")
 
-    codex_exe = custom_codex_exe.strip() if custom_codex_exe and Path(custom_codex_exe).exists() else ""
-    desktop_exe = ""
+    candidates, desktop_exe, desktop_aumid = _collect_windows_codex_candidates()
 
-    if not codex_exe:
-        p_codex, p_desktop = _find_windows_codex_from_processes()
-        codex_exe = p_codex or codex_exe
-        desktop_exe = p_desktop or desktop_exe
+    chosen_exe = ""
+    runnable = False
 
-    if not codex_exe or not desktop_exe:
-        a_codex, a_desktop = _find_windows_codex_from_appx()
-        codex_exe = codex_exe or a_codex
-        desktop_exe = desktop_exe or a_desktop
+    # 如果用户手动指定了 codex.exe，最优先试跑验证
+    if custom_codex_exe.strip() and Path(custom_codex_exe.strip()).exists():
+        chosen_exe = custom_codex_exe.strip()
+        runnable = _probe_codex_executable(chosen_exe)
 
-    if not codex_exe:
-        # 兜底：PATH / WindowsApps / VS Code 扩展内置 codex.exe
-        which_codex = shutil.which("codex")
-        if which_codex:
-            codex_exe = which_codex
-        else:
-            vscode_exts = sorted(
-                (Path.home() / ".vscode" / "extensions").glob("openai.chatgpt-*/bin/windows-x86_64/codex.exe"),
-                reverse=True,
-            )
-            if vscode_exts:
-                codex_exe = str(vscode_exts[0])
+    # 否则从候选列表依次试跑，选出第一个不会触发 [WinError 5] 的可执行文件
+    if not runnable:
+        for cand in candidates:
+            if _probe_codex_executable(cand):
+                chosen_exe = cand
+                runnable = True
+                break
+        if not chosen_exe and candidates:
+            chosen_exe = candidates[0]
 
     return CodexEnvironment(
         codex_home=str(codex_home),
-        codex_exe=codex_exe,
+        codex_exe=chosen_exe,
         desktop_app_exe=desktop_exe,
         goals_db_exists=(codex_home / "goals_1.sqlite").exists(),
         detected_machine_name=socket.gethostname(),
+        codex_exe_runnable=runnable,
+        desktop_app_aumid=desktop_aumid,
     )

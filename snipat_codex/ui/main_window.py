@@ -1,4 +1,4 @@
-"""SnipatCodex 主窗口：小白友好 4 页签交互界面。"""
+"""SnipatCodex 主窗口：现代光影卡片 + 胶囊分段导航 + iOS 滑动开关的小白友好界面。"""
 
 from __future__ import annotations
 
@@ -7,13 +7,12 @@ import subprocess
 import sys
 import time
 from datetime import datetime
-from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication,
-    QCheckBox,
+    QButtonGroup,
     QComboBox,
     QFileDialog,
     QFormLayout,
@@ -27,7 +26,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
-    QTabWidget,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -41,12 +40,20 @@ from snipat_codex.config_manager import (
     get_config_dir,
 )
 from snipat_codex.core.email_notifier import EMAIL_PROVIDER_PRESETS, EmailNotifier
-from snipat_codex.core.guardian_service import GuardianService
+from snipat_codex.core.guardian_service import GuardianService, filter_watched_goals
 from snipat_codex.models import AppConfig, CodexEnvironment, EmailConfig, GoalSnapshot, GoalStatus, QuotaSnapshot
 from snipat_codex.ui.calibration_overlay import ButtonCalibrationDialog
 from snipat_codex.ui.help_dialogs import EmailAuthGuideDialog
 from snipat_codex.ui.styles import APP_STYLESHEET
 from snipat_codex.ui.tray_icon import AppTrayIcon, make_status_icon
+from snipat_codex.ui.widgets import (
+    GlowingStatusDot,
+    ModernCheckBox,
+    QuotaMeterWidget,
+    ToggleSwitch,
+    apply_card_shadow,
+    make_meta_chip,
+)
 
 
 def _format_duration(seconds: int) -> str:
@@ -83,14 +90,14 @@ class _TestEmailWorker(QThread):
 
 
 class MainWindow(QMainWindow):
-    """SnipatCodex 主交互窗口。"""
+    """SnipatCodex 现代化主交互窗口。"""
 
     def __init__(self, start_minimized: bool = False) -> None:
         super().__init__()
         self.setWindowTitle(f"{APP_DISPLAY_NAME} v{__version__}")
         self.setWindowIcon(make_status_icon("#2563eb", "S"))
-        self.resize(860, 720)
-        self.setMinimumSize(760, 620)
+        self.resize(900, 740)
+        self.setMinimumSize(780, 630)
         self.setStyleSheet(APP_STYLESHEET)
 
         self._config_mgr = ConfigManager()
@@ -107,7 +114,6 @@ class MainWindow(QMainWindow):
         self._populate_forms_from_config()
         self._connect_signals()
 
-        # 每秒刷新一次界面上的额度倒计时文本
         self._ui_clock = QTimer(self)
         self._ui_clock.setInterval(1000)
         self._ui_clock.timeout.connect(self._refresh_countdown_view)
@@ -122,6 +128,13 @@ class MainWindow(QMainWindow):
         else:
             self.show()
 
+    def set_current_page(self, index: int) -> None:
+        """切换主界面页签（兼容脚本测试与用户点击）。"""
+        self.pages.setCurrentIndex(index)
+        btn = self._nav_group.button(index)
+        if btn is not None:
+            btn.setChecked(True)
+
     # ------------------------------------------------------------------
     # UI 搭建
     # ------------------------------------------------------------------
@@ -130,64 +143,123 @@ class MainWindow(QMainWindow):
         root.setObjectName("PageRoot")
         self.setCentralWidget(root)
         main_layout = QVBoxLayout(root)
-        main_layout.setContentsMargins(18, 16, 18, 16)
+        main_layout.setContentsMargins(22, 18, 22, 18)
         main_layout.setSpacing(14)
 
-        # 顶部总状态横幅卡片
+        # 1. 顶部光影状态横幅卡片
         banner = QFrame()
         banner.setObjectName("BannerCard")
+        apply_card_shadow(banner, blur=28, y_offset=6, alpha=20)
         b_layout = QHBoxLayout(banner)
-        b_layout.setContentsMargins(18, 14, 18, 14)
+        b_layout.setContentsMargins(20, 15, 20, 15)
         b_layout.setSpacing(14)
 
-        self.status_dot = QLabel("●")
-        self.status_dot.setStyleSheet("font-size: 24px; color: #16a34a;")
+        self.status_dot = GlowingStatusDot("#10b981")
         b_layout.addWidget(self.status_dot)
 
         text_col = QVBoxLayout()
         text_col.setSpacing(3)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(8)
         self.status_title_lbl = QLabel("正在后台守护 Codex Goal")
-        self.status_title_lbl.setStyleSheet("font-size: 16px; font-weight: 700; color: #111827;")
+        self.status_title_lbl.setStyleSheet("font-size: 16.5px; font-weight: 700; color: #0f172a;")
+        ver_pill = QLabel(f"v{__version__}")
+        ver_pill.setStyleSheet(
+            "background: #eef2ff; color: #4338ca; padding: 2px 8px; "
+            "border-radius: 8px; font-size: 11px; font-weight: 700;"
+        )
+        title_row.addWidget(self.status_title_lbl)
+        title_row.addWidget(ver_pill)
+        title_row.addStretch(1)
+
         self.status_sub_lbl = QLabel("正在连接本机 Codex 状态库并读取账号额度…")
         self.status_sub_lbl.setObjectName("SubtleText")
-        text_col.addWidget(self.status_title_lbl)
+        text_col.addLayout(title_row)
         text_col.addWidget(self.status_sub_lbl)
         b_layout.addLayout(text_col, 1)
 
         self.toggle_btn = QPushButton("⏸ 暂停守护")
-        self.toggle_btn.setMinimumWidth(120)
+        self.toggle_btn.setMinimumWidth(122)
         self.toggle_btn.clicked.connect(self._on_toggle_monitoring)
         b_layout.addWidget(self.toggle_btn)
 
         main_layout.addWidget(banner)
 
-        # 4 个直观页签
-        self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_dashboard_tab(), "📋 任务监控")
-        self.tabs.addTab(self._build_email_tab(), "📧 邮箱提醒")
-        self.tabs.addTab(self._build_settings_tab(), "⚙️ 自动续跑与设置")
-        self.tabs.addTab(self._build_logs_tab(), "📝 守护日志")
-        main_layout.addWidget(self.tabs, 1)
+        # 2. 现代胶囊分段导航栏
+        nav_wrap = QHBoxLayout()
+        nav_bar = QFrame()
+        nav_bar.setObjectName("NavBar")
+        nav_layout = QHBoxLayout(nav_bar)
+        nav_layout.setContentsMargins(4, 4, 4, 4)
+        nav_layout.setSpacing(4)
+
+        self._nav_group = QButtonGroup(self)
+        self._nav_group.setExclusive(True)
+        nav_items = [
+            (0, "📋  任务监控"),
+            (1, "📧  邮箱提醒"),
+            (2, "⚙️  自动续跑与设置"),
+            (3, "📝  守护日志"),
+        ]
+        for idx, text in nav_items:
+            btn = QPushButton(text)
+            btn.setObjectName("NavTabBtn")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            if idx == 0:
+                btn.setChecked(True)
+            self._nav_group.addButton(btn, idx)
+            nav_layout.addWidget(btn)
+
+        nav_wrap.addWidget(nav_bar)
+        nav_wrap.addStretch(1)
+        main_layout.addLayout(nav_wrap)
+
+        # 3. 堆叠页面区
+        self.pages = QStackedWidget()
+        self.pages.addWidget(self._build_dashboard_tab())
+        self.pages.addWidget(self._build_email_tab())
+        self.pages.addWidget(self._build_settings_tab())
+        self.pages.addWidget(self._build_logs_tab())
+        self._nav_group.idClicked.connect(self.pages.setCurrentIndex)
+        main_layout.addWidget(self.pages, 1)
 
     def _build_dashboard_tab(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(2, 10, 2, 2)
-        layout.setSpacing(10)
+        layout.setContentsMargins(0, 2, 0, 0)
+        layout.setSpacing(12)
 
-        # 额度概览条
-        quota_bar = QFrame()
-        quota_bar.setObjectName("Card")
-        qb_layout = QHBoxLayout(quota_bar)
-        qb_layout.setContentsMargins(14, 10, 14, 10)
-        self.quota_summary_lbl = QLabel("⏳ 正在读取 Codex 账号额度状态…")
-        self.quota_summary_lbl.setStyleSheet("font-weight: 600; color: #374151;")
-        qb_layout.addWidget(self.quota_summary_lbl, 1)
+        # 额度可视化仪表卡片
+        self.quota_meter = QuotaMeterWidget(on_refresh=self._service.request_immediate_refresh)
+        layout.addWidget(self.quota_meter)
 
-        refresh_btn = QPushButton("🔄 立即刷新")
-        refresh_btn.clicked.connect(self._service.request_immediate_refresh)
-        qb_layout.addWidget(refresh_btn)
-        layout.addWidget(quota_bar)
+        # 安全守护控制条
+        filter_bar = QFrame()
+        filter_bar.setObjectName("InfoBox")
+        fb_layout = QHBoxLayout(filter_bar)
+        fb_layout.setContentsMargins(14, 10, 14, 10)
+        fb_layout.setSpacing(12)
+
+        self.watch_scope_lbl = QLabel("🛡️ 安全模式：仅守护下方你主动勾选的会话（未勾选及手动暂停会话绝不会自动启动）")
+        self.watch_scope_lbl.setWordWrap(True)
+        self.watch_scope_lbl.setStyleSheet("color: #1e40af; font-size: 12.5px; font-weight: 600;")
+        fb_layout.addWidget(self.watch_scope_lbl, 1)
+
+        self.hide_inactive_chk = ToggleSwitch("隐藏已暂停/已完成")
+        self.hide_inactive_chk.toggled.connect(self._on_hide_inactive_toggled)
+        fb_layout.addWidget(self.hide_inactive_chk)
+
+        select_active_btn = QPushButton("勾选活跃任务")
+        select_active_btn.setObjectName("GhostBtn")
+        select_active_btn.clicked.connect(self._on_select_active_goals)
+        fb_layout.addWidget(select_active_btn)
+
+        clear_watch_btn = QPushButton("全部取消")
+        clear_watch_btn.setObjectName("GhostBtn")
+        clear_watch_btn.clicked.connect(self._on_clear_watched_goals)
+        fb_layout.addWidget(clear_watch_btn)
+        layout.addWidget(filter_bar)
 
         # Goal 卡片滚动区
         scroll = QScrollArea()
@@ -196,8 +268,8 @@ class MainWindow(QMainWindow):
         self.goals_container = QWidget()
         self.goals_container.setObjectName("ScrollContent")
         self.goals_layout = QVBoxLayout(self.goals_container)
-        self.goals_layout.setContentsMargins(0, 0, 4, 0)
-        self.goals_layout.setSpacing(10)
+        self.goals_layout.setContentsMargins(2, 2, 8, 8)
+        self.goals_layout.setSpacing(12)
         self.goals_layout.addStretch(1)
         scroll.setWidget(self.goals_container)
         layout.addWidget(scroll, 1)
@@ -206,8 +278,8 @@ class MainWindow(QMainWindow):
     def _build_email_tab(self) -> QWidget:
         wrapper = QWidget()
         wrapper_layout = QVBoxLayout(wrapper)
-        wrapper_layout.setContentsMargins(0, 6, 0, 0)
-        wrapper_layout.setSpacing(10)
+        wrapper_layout.setContentsMargins(0, 2, 0, 0)
+        wrapper_layout.setSpacing(12)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -215,26 +287,29 @@ class MainWindow(QMainWindow):
         page = QWidget()
         page.setObjectName("ScrollContent")
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(2, 4, 8, 8)
-        layout.setSpacing(12)
+        layout.setContentsMargins(2, 2, 8, 8)
+        layout.setSpacing(14)
 
-        # 卡片 1：3 步邮箱配置
+        # 卡片 1：邮箱账号配置
         card1 = QFrame()
         card1.setObjectName("Card")
+        apply_card_shadow(card1, blur=22, y_offset=4, alpha=14)
         c1_layout = QVBoxLayout(card1)
-        c1_layout.setContentsMargins(18, 16, 18, 16)
-        c1_layout.setSpacing(12)
+        c1_layout.setContentsMargins(20, 18, 20, 18)
+        c1_layout.setSpacing(13)
 
-        t1 = QLabel("第一步：填写邮箱信息（30 秒搞定）")
+        header1 = QHBoxLayout()
+        t1 = QLabel("第一步 · 填写发件与接收邮箱（30 秒搞定）")
         t1.setObjectName("SectionTitle")
-        c1_layout.addWidget(t1)
-
-        self.email_enabled_chk = QCheckBox("开启邮件提醒功能（强烈建议开启）")
-        self.email_enabled_chk.setStyleSheet("font-weight: 600; color: #111827;")
-        c1_layout.addWidget(self.email_enabled_chk)
+        header1.addWidget(t1)
+        header1.addStretch(1)
+        self.email_enabled_chk = ToggleSwitch("开启邮件提醒")
+        self.email_enabled_chk.setStyleSheet("font-weight: 700; color: #0f172a;")
+        header1.addWidget(self.email_enabled_chk)
+        c1_layout.addLayout(header1)
 
         form = QFormLayout()
-        form.setSpacing(10)
+        form.setSpacing(11)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
         self.provider_combo = QComboBox()
@@ -248,14 +323,16 @@ class MainWindow(QMainWindow):
         form.addRow("发件邮箱：", self.sender_edit)
 
         pwd_row = QHBoxLayout()
+        pwd_row.setSpacing(8)
         self.password_edit = QLineEdit()
         self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.password_edit.setPlaceholderText("填入 16 位邮箱授权码（不是登录密码）")
+        self.password_edit.setPlaceholderText("填入 16 位邮箱授权码（注意：不是邮箱登录密码）")
         pwd_row.addWidget(self.password_edit, 1)
 
         self.show_pwd_btn = QPushButton("显示")
+        self.show_pwd_btn.setObjectName("GhostBtn")
         self.show_pwd_btn.setCheckable(True)
-        self.show_pwd_btn.setFixedWidth(58)
+        self.show_pwd_btn.setFixedWidth(60)
         self.show_pwd_btn.toggled.connect(
             lambda checked: self.password_edit.setEchoMode(
                 QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
@@ -273,7 +350,6 @@ class MainWindow(QMainWindow):
         self.recipient_edit.setPlaceholderText("留空则默认发到上面的发件邮箱自己")
         form.addRow("接收提醒邮箱：", self.recipient_edit)
 
-        # 高级 SMTP 参数（选自定义时展开）
         self.advanced_smtp_box = QWidget()
         adv_layout = QFormLayout(self.advanced_smtp_box)
         adv_layout.setContentsMargins(0, 6, 0, 0)
@@ -282,8 +358,8 @@ class MainWindow(QMainWindow):
         self.smtp_port_spin = QSpinBox()
         self.smtp_port_spin.setRange(1, 65535)
         self.smtp_port_spin.setValue(465)
-        self.smtp_ssl_chk = QCheckBox("使用 SSL 加密（端口 465）")
-        self.smtp_tls_chk = QCheckBox("使用 STARTTLS 加密（端口 587）")
+        self.smtp_ssl_chk = ModernCheckBox("使用 SSL 加密（端口 465）")
+        self.smtp_tls_chk = ModernCheckBox("使用 STARTTLS 加密（端口 587）")
         adv_layout.addRow("SMTP 服务器：", self.smtp_host_edit)
         adv_layout.addRow("SMTP 端口：", self.smtp_port_spin)
         adv_layout.addRow("", self.smtp_ssl_chk)
@@ -293,20 +369,21 @@ class MainWindow(QMainWindow):
         c1_layout.addLayout(form)
         layout.addWidget(card1)
 
-        # 卡片 2：提醒触发规则
+        # 卡片 2：提醒规则
         card2 = QFrame()
         card2.setObjectName("Card")
+        apply_card_shadow(card2, blur=22, y_offset=4, alpha=14)
         c2_layout = QVBoxLayout(card2)
-        c2_layout.setContentsMargins(18, 16, 18, 16)
-        c2_layout.setSpacing(10)
+        c2_layout.setContentsMargins(20, 18, 20, 18)
+        c2_layout.setSpacing(11)
 
-        t2 = QLabel("第二步：选择什么时候发邮件提醒我")
+        t2 = QLabel("第二步 · 选择提醒触发时机")
         t2.setObjectName("SectionTitle")
         c2_layout.addWidget(t2)
 
-        self.chk_notify_human = QCheckBox("需要人工介入时发邮件提醒（等待权限审批、Codex 提问、状态变为 blocked）")
-        self.chk_notify_quota = QCheckBox("遇到额度不足暂停 / 额度恢复并自动续跑成功时也发邮件告知（可选）")
-        self.chk_notify_complete = QCheckBox("Goal 任务顺利完成时发邮件报喜（可选）")
+        self.chk_notify_human = ModernCheckBox("需要人工介入时发邮件提醒（等待权限审批、Codex 提问、状态变为 blocked）")
+        self.chk_notify_quota = ModernCheckBox("遇到额度不足暂停 / 额度恢复并自动续跑成功时也发邮件告知（可选）")
+        self.chk_notify_complete = ModernCheckBox("Goal 任务顺利完成时发邮件报喜（可选）")
         c2_layout.addWidget(self.chk_notify_human)
         c2_layout.addWidget(self.chk_notify_quota)
         c2_layout.addWidget(self.chk_notify_complete)
@@ -322,16 +399,19 @@ class MainWindow(QMainWindow):
         repeat_row.addStretch(1)
         c2_layout.addLayout(repeat_row)
         layout.addWidget(card2)
-
         layout.addStretch(1)
+
         scroll.setWidget(page)
         wrapper_layout.addWidget(scroll, 1)
 
-        # 底部固定操作按钮区（始终可见，无需滚动查找）
+        # 底部悬浮操作栏
         action_bar = QFrame()
-        action_bar.setObjectName("Card")
+        action_bar.setObjectName("ActionFooter")
+        apply_card_shadow(action_bar, blur=18, y_offset=3, alpha=14)
         action_row = QHBoxLayout(action_bar)
-        action_row.setContentsMargins(14, 10, 14, 10)
+        action_row.setContentsMargins(16, 11, 16, 11)
+        action_row.setSpacing(10)
+
         self.test_email_btn = QPushButton("📨 一键发送测试邮件")
         self.test_email_btn.setObjectName("SuccessBtn")
         self.test_email_btn.clicked.connect(self._on_send_test_email)
@@ -340,17 +420,21 @@ class MainWindow(QMainWindow):
         save_email_btn.setObjectName("PrimaryBtn")
         save_email_btn.clicked.connect(self._on_save_config)
 
+        sec_note = QLabel("🔒 授权码采用 Windows DPAPI 本机加密保存")
+        sec_note.setObjectName("SubtleText")
+
         action_row.addWidget(self.test_email_btn)
         action_row.addWidget(save_email_btn)
         action_row.addStretch(1)
+        action_row.addWidget(sec_note)
         wrapper_layout.addWidget(action_bar)
         return wrapper
 
     def _build_settings_tab(self) -> QWidget:
         wrapper = QWidget()
         wrapper_layout = QVBoxLayout(wrapper)
-        wrapper_layout.setContentsMargins(0, 6, 0, 0)
-        wrapper_layout.setSpacing(10)
+        wrapper_layout.setContentsMargins(0, 2, 0, 0)
+        wrapper_layout.setSpacing(12)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -358,31 +442,39 @@ class MainWindow(QMainWindow):
         page = QWidget()
         page.setObjectName("ScrollContent")
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(2, 4, 8, 8)
-        layout.setSpacing(12)
+        layout.setContentsMargins(2, 2, 8, 8)
+        layout.setSpacing(14)
 
-        # 卡片 1：额度恢复自动续跑
+        # 卡片 1：守护范围与自动续跑
         card1 = QFrame()
         card1.setObjectName("Card")
+        apply_card_shadow(card1, blur=22, y_offset=4, alpha=14)
         c1 = QVBoxLayout(card1)
-        c1.setContentsMargins(18, 16, 18, 16)
-        c1.setSpacing(10)
+        c1.setContentsMargins(20, 18, 20, 18)
+        c1.setSpacing(12)
 
-        t1 = QLabel("额度不足恢复后 · 自动点击 Start / 恢复目标")
+        hdr1 = QHBoxLayout()
+        t1 = QLabel("守护范围与额度恢复自动续跑")
         t1.setObjectName("SectionTitle")
-        c1.addWidget(t1)
+        hdr1.addWidget(t1)
+        hdr1.addStretch(1)
+        self.auto_resume_chk = ToggleSwitch("开启额度恢复自动续跑")
+        self.auto_resume_chk.setStyleSheet("font-weight: 700; color: #0f172a;")
+        hdr1.addWidget(self.auto_resume_chk)
+        c1.addLayout(hdr1)
 
-        self.auto_resume_chk = QCheckBox("开启额度恢复自动续跑（检测到 usage_limited 后自动盯住重置时间并恢复）")
-        self.auto_resume_chk.setStyleSheet("font-weight: 600;")
-        c1.addWidget(self.auto_resume_chk)
+        wm_form = QFormLayout()
+        wm_form.setSpacing(10)
+        self.watch_mode_combo = QComboBox()
+        self.watch_mode_combo.addItem("仅守护我在首页勾选的会话（推荐，最安全，绝不误触历史会话）", "selected")
+        self.watch_mode_combo.addItem("自动守护全部会话（注：手动暂停的历史会话仍绝不会自动启动）", "all")
+        wm_form.addRow("会话守护范围：", self.watch_mode_combo)
 
-        strat_row = QHBoxLayout()
-        strat_row.addWidget(QLabel("自动恢复方式："))
         self.strategy_combo = QComboBox()
         self.strategy_combo.addItem("智能混合模式（推荐：自动点击桌面按钮 + 校准坐标 + 官方协议保底）", "hybrid")
         self.strategy_combo.addItem("仅模拟桌面按钮点击（不调用官方底层协议唤醒）", "ui_only")
-        strat_row.addWidget(self.strategy_combo, 1)
-        c1.addLayout(strat_row)
+        wm_form.addRow("自动续跑策略：", self.strategy_combo)
+        c1.addLayout(wm_form)
 
         self.calib_status_lbl = QLabel("按钮坐标保底：未校准（将优先通过 Windows 智能控件识别自动查找「恢复目标 / Start」按钮）")
         self.calib_status_lbl.setObjectName("SubtleText")
@@ -390,11 +482,15 @@ class MainWindow(QMainWindow):
         c1.addWidget(self.calib_status_lbl)
 
         calib_row = QHBoxLayout()
-        pick_btn = QPushButton("🎯 3 秒拾取 Start 按钮位置（保底校准）")
+        calib_row.setSpacing(8)
+        pick_btn = QPushButton("🎯 3 秒拾取 Start 按钮位置")
+        pick_btn.setObjectName("GhostBtn")
         pick_btn.clicked.connect(self._on_open_calibration)
         clear_calib_btn = QPushButton("清除校准")
+        clear_calib_btn.setObjectName("GhostBtn")
         clear_calib_btn.clicked.connect(self._on_clear_calibration)
         wake_test_btn = QPushButton("🪟 测试唤醒 Codex 窗口")
+        wake_test_btn.setObjectName("GhostBtn")
         wake_test_btn.clicked.connect(self._on_test_wake_window)
         calib_row.addWidget(pick_btn)
         calib_row.addWidget(clear_calib_btn)
@@ -406,25 +502,31 @@ class MainWindow(QMainWindow):
         # 卡片 2：跨电脑环境自适应
         card2 = QFrame()
         card2.setObjectName("Card")
+        apply_card_shadow(card2, blur=22, y_offset=4, alpha=14)
         c2 = QVBoxLayout(card2)
-        c2.setContentsMargins(18, 16, 18, 16)
+        c2.setContentsMargins(20, 18, 20, 18)
         c2.setSpacing(10)
 
-        t2 = QLabel("本机 Codex 环境自动识别（换电脑无需手动改代码）")
+        t2 = QLabel("本机 Codex 环境自动识别（换电脑即拷即用）")
         t2.setObjectName("SectionTitle")
         c2.addWidget(t2)
 
         self.env_status_lbl = QLabel("正在检测本机 Codex 路径…")
         self.env_status_lbl.setWordWrap(True)
+        self.env_status_lbl.setStyleSheet(
+            "background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; "
+            "padding: 10px 12px; color: #334155; line-height: 1.55;"
+        )
         c2.addWidget(self.env_status_lbl)
 
         path_form = QFormLayout()
-        path_form.setSpacing(8)
+        path_form.setSpacing(9)
 
         home_row = QHBoxLayout()
         self.codex_home_edit = QLineEdit()
         self.codex_home_edit.setPlaceholderText("留空则自动识别当前电脑的 ~/.codex 目录")
         browse_home_btn = QPushButton("浏览…")
+        browse_home_btn.setObjectName("GhostBtn")
         browse_home_btn.clicked.connect(self._on_browse_codex_home)
         home_row.addWidget(self.codex_home_edit, 1)
         home_row.addWidget(browse_home_btn)
@@ -432,8 +534,9 @@ class MainWindow(QMainWindow):
 
         exe_row = QHBoxLayout()
         self.codex_exe_edit = QLineEdit()
-        self.codex_exe_edit.setPlaceholderText("留空则自动识别 Microsoft Store 版 OpenAI Codex")
+        self.codex_exe_edit.setPlaceholderText("留空则优先识别无权限限制的本地 codex.exe")
         browse_exe_btn = QPushButton("浏览…")
+        browse_exe_btn.setObjectName("GhostBtn")
         browse_exe_btn.clicked.connect(self._on_browse_codex_exe)
         exe_row.addWidget(self.codex_exe_edit, 1)
         exe_row.addWidget(browse_exe_btn)
@@ -442,19 +545,20 @@ class MainWindow(QMainWindow):
         c2.addLayout(path_form)
         layout.addWidget(card2)
 
-        # 卡片 3：常规后台运行设置
+        # 卡片 3：后台常驻与系统设置
         card3 = QFrame()
         card3.setObjectName("Card")
+        apply_card_shadow(card3, blur=22, y_offset=4, alpha=14)
         c3 = QVBoxLayout(card3)
-        c3.setContentsMargins(18, 16, 18, 16)
-        c3.setSpacing(10)
+        c3.setContentsMargins(20, 18, 20, 18)
+        c3.setSpacing(11)
 
         t3 = QLabel("后台常驻与系统设置")
         t3.setObjectName("SectionTitle")
         c3.addWidget(t3)
 
-        self.autostart_chk = QCheckBox("随 Windows 开机自动启动（静默最小化到系统托盘）")
-        self.tray_close_chk = QCheckBox("点击右上角关闭按钮时最小化到右下角托盘（继续后台监测）")
+        self.autostart_chk = ToggleSwitch("随 Windows 开机自动启动（静默最小化到系统托盘）")
+        self.tray_close_chk = ToggleSwitch("点击右上角关闭按钮时最小化到右下角托盘（保持后台守护）")
         c3.addWidget(self.autostart_chk)
         c3.addWidget(self.tray_close_chk)
 
@@ -467,15 +571,16 @@ class MainWindow(QMainWindow):
         poll_row.addStretch(1)
         c3.addLayout(poll_row)
         layout.addWidget(card3)
-
         layout.addStretch(1)
+
         scroll.setWidget(page)
         wrapper_layout.addWidget(scroll, 1)
 
         save_bar = QFrame()
-        save_bar.setObjectName("Card")
+        save_bar.setObjectName("ActionFooter")
+        apply_card_shadow(save_bar, blur=18, y_offset=3, alpha=14)
         sb_layout = QHBoxLayout(save_bar)
-        sb_layout.setContentsMargins(14, 10, 14, 10)
+        sb_layout.setContentsMargins(16, 11, 16, 11)
         save_btn = QPushButton("💾 保存全部设置")
         save_btn.setObjectName("PrimaryBtn")
         save_btn.clicked.connect(self._on_save_config)
@@ -487,20 +592,41 @@ class MainWindow(QMainWindow):
     def _build_logs_tab(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(2, 10, 2, 2)
-        layout.setSpacing(10)
+        layout.setContentsMargins(0, 2, 0, 0)
+        layout.setSpacing(12)
+
+        console = QFrame()
+        console.setObjectName("ConsoleCard")
+        apply_card_shadow(console, blur=24, y_offset=6, alpha=28)
+        cl = QVBoxLayout(console)
+        cl.setContentsMargins(14, 12, 14, 12)
+        cl.setSpacing(6)
+
+        hdr = QHBoxLayout()
+        dots = QLabel("●  ●  ●")
+        dots.setStyleSheet("color: #475569; font-size: 11px; letter-spacing: 2px;")
+        title = QLabel("SnipatCodex 实时守护时间线")
+        title.setStyleSheet("color: #94a3b8; font-size: 12px; font-weight: 600;")
+        hdr.addWidget(dots)
+        hdr.addSpacing(8)
+        hdr.addWidget(title)
+        hdr.addStretch(1)
+        cl.addLayout(hdr)
 
         self.log_viewer = QPlainTextEdit()
         self.log_viewer.setObjectName("LogViewer")
         self.log_viewer.setReadOnly(True)
         self.log_viewer.setMaximumBlockCount(1000)
-        layout.addWidget(self.log_viewer, 1)
+        cl.addWidget(self.log_viewer, 1)
+        layout.addWidget(console, 1)
 
         btn_row = QHBoxLayout()
         clear_btn = QPushButton("清空日志")
+        clear_btn.setObjectName("GhostBtn")
         clear_btn.clicked.connect(self.log_viewer.clear)
 
         open_cfg_btn = QPushButton("📂 打开配置文件夹")
+        open_cfg_btn.setObjectName("GhostBtn")
         open_cfg_btn.clicked.connect(self._on_open_config_dir)
 
         btn_row.addWidget(clear_btn)
@@ -548,6 +674,10 @@ class MainWindow(QMainWindow):
             self.repeat_combo.setCurrentIndex(rep_idx)
 
         self.auto_resume_chk.setChecked(cfg.resume.auto_resume_enabled)
+        wm_idx = self.watch_mode_combo.findData(cfg.watch_mode)
+        if wm_idx >= 0:
+            self.watch_mode_combo.setCurrentIndex(wm_idx)
+        self.hide_inactive_chk.setChecked(cfg.hide_inactive_goals)
         st_idx = self.strategy_combo.findData(cfg.resume.strategy)
         if st_idx >= 0:
             self.strategy_combo.setCurrentIndex(st_idx)
@@ -607,89 +737,129 @@ class MainWindow(QMainWindow):
 
     def _on_env_updated(self, env: CodexEnvironment) -> None:
         db_flag = "✅ 已检测到 goals_1.sqlite" if env.goals_db_exists else "⚠️ 暂未发现 goals_1.sqlite（尚未运行过 Goal 或目录不对）"
-        exe_flag = f"✅ {env.codex_exe}" if env.codex_exe else "⚠️ 未自动定位到 codex.exe（可手动浏览指定）"
+        if env.codex_exe_runnable:
+            exe_flag = f"✅ 官方接口模式可用（{env.codex_exe}）"
+        else:
+            exe_flag = "✅ 本地只读兼容模式（已自动绕过 WindowsApps 权限限制，使用本地会话日志读取额度 + 商店别名唤醒窗口）"
         self.env_status_lbl.setText(
             f"电脑名称：{env.detected_machine_name}\n"
             f"数据目录：{env.codex_home}（{db_flag}）\n"
-            f"客户端核心：{exe_flag}"
+            f"运行模式：{exe_flag}"
         )
 
     def _update_top_banner(self) -> None:
         enabled = self._config.monitoring_enabled
-        has_human = any(g.pending_human_action is not None for g in self._goals)
-        has_quota = any(g.status == GoalStatus.USAGE_LIMITED for g in self._goals)
-        active_cnt = sum(1 for g in self._goals if g.status == GoalStatus.ACTIVE)
+        watched = filter_watched_goals(self._goals, self._config)
+        ignored_cnt = max(0, len(self._goals) - len(watched))
+        has_human = any(g.pending_human_action is not None for g in watched)
+        has_quota = any(g.status == GoalStatus.USAGE_LIMITED for g in watched)
+
+        if self._config.watch_mode == "selected":
+            self.watch_scope_lbl.setText(
+                f"🛡️ 安全模式：仅守护已勾选的 {len(watched)} 个会话（其余 {ignored_cnt} 个未勾选会话已彻底忽略，绝不会自动启动）"
+            )
+        else:
+            self.watch_scope_lbl.setText(
+                f"🛡️ 全量监测模式：共监测 {len(watched)} 个会话（仅 usage_limited 会自动续跑，手动暂停会话绝不会自动启动）"
+            )
 
         if not enabled:
-            self.status_dot.setStyleSheet("font-size: 24px; color: #9ca3af;")
+            self.status_dot.set_color("#94a3b8")
             self.status_title_lbl.setText("后台守护已暂停")
             self.status_sub_lbl.setText("点击右侧「开启守护」恢复实时监测与自动续跑")
             self.toggle_btn.setText("▶ 开启守护")
             self._tray.set_state("paused", f"{APP_DISPLAY_NAME}（已暂停）", False)
         elif has_human:
-            self.status_dot.setStyleSheet("font-size: 24px; color: #dc2626;")
-            self.status_title_lbl.setText("有 Goal 需要您人工介入处理！")
+            self.status_dot.set_color("#ef4444")
+            self.status_title_lbl.setText("已守护的 Goal 需要您人工介入处理！")
             self.status_sub_lbl.setText("请查看下方红色卡片并回到 Codex 桌面端确认操作")
             self.toggle_btn.setText("⏸ 暂停守护")
             self._tray.set_state("alert", f"{APP_DISPLAY_NAME} · 有任务需人工操作！", True)
         elif has_quota:
-            self.status_dot.setStyleSheet("font-size: 24px; color: #d97706;")
-            self.status_title_lbl.setText("监测到额度不足暂停 · 等待自动续跑")
+            self.status_dot.set_color("#f59e0b")
+            self.status_title_lbl.setText("已守护的 Goal 额度不足 · 等待自动续跑")
             self.status_sub_lbl.setText("已开启额度恢复倒计时，重置后将自动点击恢复按钮")
             self.toggle_btn.setText("⏸ 暂停守护")
             self._tray.set_state("quota", f"{APP_DISPLAY_NAME} · 等待额度恢复自动续跑", True)
         else:
-            self.status_dot.setStyleSheet("font-size: 24px; color: #16a34a;")
+            self.status_dot.set_color("#10b981")
             self.status_title_lbl.setText("正在后台守护 Codex Goal")
-            self.status_sub_lbl.setText(
-                f"共发现 {len(self._goals)} 个 Goal（其中 {active_cnt} 个运行中）· 邮件提醒：{'已开启' if self._config.email.enabled else '未开启'}"
-            )
+            if self._config.watch_mode == "selected" and len(watched) == 0 and len(self._goals) > 0:
+                sub = f"发现 {len(self._goals)} 个历史/会话，当前勾选守护 0 个（请在下方卡片拨动开关勾选要守护的任务）"
+            else:
+                sub = (
+                    f"正在守护 {len(watched)} 个任务（已忽略 {ignored_cnt} 个）"
+                    f" · 邮件提醒：{'已开启' if self._config.email.enabled else '未开启'}"
+                )
+            self.status_sub_lbl.setText(sub)
             self.toggle_btn.setText("⏸ 暂停守护")
-            self._tray.set_state("active", f"{APP_DISPLAY_NAME} · 正常运行中", True)
+            self._tray.set_state("active", f"{APP_DISPLAY_NAME} · 守护 {len(watched)} 个任务", True)
 
     def _refresh_countdown_view(self) -> None:
         q = self._quota
         if q is None:
-            self.quota_summary_lbl.setText("⏳ 正在读取 Codex 账号额度状态…")
+            self.quota_meter.update_quota("⏳ 正在读取 Codex 账号额度状态…", None, None)
             return
         if q.raw_error:
-            self.quota_summary_lbl.setText(f"⚠️ 额度接口暂不可用（将按定时兜底重试）：{q.raw_error[:60]}")
+            self.quota_meter.update_quota(
+                "🟢 本地只读兼容模式运行中（额度信息将在 Codex 运行新回合后自动同步）",
+                None,
+                None,
+            )
             return
-        parts = []
-        if q.primary is not None:
-            parts.append(f"5小时窗口已用 {q.primary.used_percent:.0f}%")
-        if q.secondary is not None:
-            parts.append(f"周窗口已用 {q.secondary.used_percent:.0f}%")
-        summary = " · ".join(parts) if parts else "已连接"
-        if not q.is_available_now and q.next_reset_unix:
-            self.quota_summary_lbl.setText(f"🟠 额度已达上限（{summary}）· {_format_countdown(q.next_reset_unix)}")
-        elif q.is_available_now:
-            self.quota_summary_lbl.setText(f"🟢 账号额度充足（{summary}）")
-        else:
-            self.quota_summary_lbl.setText(f"🟠 当前账号受限（{summary}）")
 
-        # 同步更新卡片里的倒计时标签（不重建卡片）
+        p_pct = q.primary.used_percent if q.primary is not None else None
+        s_pct = q.secondary.used_percent if q.secondary is not None else None
+        source_tag = "（本地日志）" if q.plan_type in ("local-log", "local-error-log", "local-readonly") else ""
+
+        if not q.is_available_now and q.next_reset_unix:
+            headline = f"🟠 额度已达上限{source_tag} · {_format_countdown(q.next_reset_unix)}"
+        elif q.is_available_now:
+            headline = f"🟢 Codex 账号额度充足{source_tag}"
+        else:
+            headline = f"🟠 当前账号受限{source_tag}"
+
+        self.quota_meter.update_quota(headline, p_pct, s_pct)
+
         for lbl in self.goals_container.findChildren(QLabel, "CountdownLabel"):
             if q.next_reset_unix:
                 lbl.setText(f"⏳ 额度不足暂停中 · {_format_countdown(q.next_reset_unix)}，恢复后将自动点击继续")
 
     def _render_goal_cards(self) -> None:
-        # 清空旧卡片
         while self.goals_layout.count() > 0:
             item = self.goals_layout.takeAt(0)
             w = item.widget()
             if w is not None:
                 w.deleteLater()
 
-        if not self._goals:
+        watched_set = set(self._config.watched_thread_ids or [])
+        all_mode = self._config.watch_mode == "all"
+
+        visible_goals = [
+            g
+            for g in self._goals
+            if not (
+                self._config.hide_inactive_goals
+                and g.status in (GoalStatus.PAUSED, GoalStatus.COMPLETE)
+                and (g.thread_id not in watched_set)
+            )
+        ]
+
+        if not visible_goals:
             empty = QFrame()
             empty.setObjectName("Card")
+            apply_card_shadow(empty, blur=18, y_offset=4, alpha=12)
             el = QVBoxLayout(empty)
-            el.setContentsMargins(24, 36, 24, 36)
-            lbl = QLabel("当前电脑的 Codex 中还没有检测到 Goal 任务")
+            el.setContentsMargins(24, 40, 24, 40)
+            el.setSpacing(6)
+            if self._goals:
+                lbl = QLabel(f"已隐藏 {len(self._goals)} 个已暂停 / 已完成的历史会话")
+                sub = QLabel("关闭上方「隐藏已暂停/已完成」开关可重新查看全部历史会话。")
+            else:
+                lbl = QLabel("当前电脑的 Codex 中还没有检测到 Goal 任务")
+                sub = QLabel("当你在 OpenAI Codex 桌面客户端中开启一个 Goal 后，这里会自动出现实时监控卡片。")
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            lbl.setStyleSheet("font-size: 15px; font-weight: 600; color: #374151;")
-            sub = QLabel("当你在 OpenAI Codex 桌面客户端中开启一个 Goal 后，这里会自动出现实时监控卡片。")
+            lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #334155;")
             sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
             sub.setObjectName("SubtleText")
             el.addWidget(lbl)
@@ -703,25 +873,80 @@ class MainWindow(QMainWindow):
             GoalStatus.BLOCKED: ("#fee2e2", "#b91c1c"),
             GoalStatus.USAGE_LIMITED: ("#fef3c7", "#b45309"),
             GoalStatus.BUDGET_LIMITED: ("#ffedd5", "#c2410c"),
-            GoalStatus.PAUSED: ("#f3f4f6", "#4b5563"),
+            GoalStatus.PAUSED: ("#f1f5f9", "#475569"),
             GoalStatus.COMPLETE: ("#dbeafe", "#1d4ed8"),
-            GoalStatus.UNKNOWN: ("#f3f4f6", "#4b5563"),
+            GoalStatus.UNKNOWN: ("#f1f5f9", "#475569"),
         }
 
-        for g in self._goals:
-            card = QFrame()
-            card.setObjectName("Card")
-            cl = QVBoxLayout(card)
-            cl.setContentsMargins(16, 14, 16, 14)
-            cl.setSpacing(8)
+        visible_goals.sort(
+            key=lambda g: (
+                0 if (all_mode or g.thread_id in watched_set) else 1,
+                0 if g.status in (GoalStatus.BLOCKED, GoalStatus.USAGE_LIMITED, GoalStatus.ACTIVE) else 1,
+                -g.updated_at_ms,
+            )
+        )
 
+        for g in visible_goals:
+            is_watched = all_mode or (g.thread_id in watched_set)
+            card = QFrame()
+            card.setObjectName("WatchedCard" if is_watched else "IgnoredCard")
+            apply_card_shadow(
+                card,
+                blur=22 if is_watched else 14,
+                y_offset=5 if is_watched else 3,
+                alpha=18 if is_watched else 10,
+                color_rgb=(37, 99, 235) if is_watched else (15, 23, 42),
+            )
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(18, 15, 18, 15)
+            cl.setSpacing(10)
+
+            # 顶部守护滑动开关行
+            watch_row = QHBoxLayout()
+            watch_sw = ToggleSwitch(
+                "守护此任务（人工介入发邮件 + 额度恢复自动续跑）"
+                if not all_mode
+                else "当前为全量守护模式（可在设置切换为按会话勾选）"
+            )
+            watch_sw.setChecked(is_watched)
+            watch_sw.setEnabled(not all_mode)
+            watch_sw.setStyleSheet(
+                "font-weight: 700; color: #1e40af; font-size: 12.5px;"
+                if is_watched
+                else "font-weight: 600; color: #64748b; font-size: 12.5px;"
+            )
+            tid_for_sw = g.thread_id
+            watch_sw.toggled.connect(lambda checked, t=tid_for_sw: self._on_goal_watch_toggled(t, checked))
+            watch_row.addWidget(watch_sw, 1)
+
+            state_pill = QLabel("🛡️ 守护中" if is_watched else "已忽略 · 不监测不启动")
+            state_pill.setStyleSheet(
+                "background: #dbeafe; color: #1d4ed8; padding: 3px 10px; border-radius: 10px; font-size: 11.5px; font-weight: 700;"
+                if is_watched
+                else "background: #e2e8f0; color: #64748b; padding: 3px 10px; border-radius: 10px; font-size: 11.5px; font-weight: 600;"
+            )
+            watch_row.addWidget(state_pill)
+            cl.addLayout(watch_row)
+
+            # 细分隔线
+            sep = QFrame()
+            sep.setFixedHeight(1)
+            sep.setStyleSheet("background-color: #f1f5f9; border: none;")
+            cl.addWidget(sep)
+
+            # 标题与状态徽章
             top_row = QHBoxLayout()
+            top_row.setSpacing(10)
             name_lbl = QLabel(g.display_name)
             name_lbl.setWordWrap(True)
-            name_lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #111827;")
+            name_lbl.setStyleSheet(
+                "font-size: 15px; font-weight: 700; color: #0f172a;"
+                if is_watched
+                else "font-size: 14px; font-weight: 600; color: #475569;"
+            )
             top_row.addWidget(name_lbl, 1)
 
-            bg_c, fg_c = badge_styles.get(g.status, ("#f3f4f6", "#4b5563"))
+            bg_c, fg_c = badge_styles.get(g.status, ("#f1f5f9", "#475569"))
             badge = QLabel(g.status.label_zh)
             badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
             badge.setStyleSheet(
@@ -733,25 +958,34 @@ class MainWindow(QMainWindow):
 
             obj_lbl = QLabel(g.objective_preview)
             obj_lbl.setWordWrap(True)
-            obj_lbl.setStyleSheet("color: #4b5563; font-size: 12.5px;")
+            obj_lbl.setStyleSheet("color: #64748b; font-size: 12.5px; line-height: 1.45;")
             cl.addWidget(obj_lbl)
 
-            meta_text = (
-                f"⏱ 已运行 {_format_duration(g.time_used_seconds)}   |   "
-                f"🔢 Token：{g.tokens_used:,}"
-                + (f" / {g.token_budget:,}" if g.token_budget else "")
-                + (f"   |   📁 {g.cwd}" if g.cwd else "")
-            )
-            meta_lbl = QLabel(meta_text)
-            meta_lbl.setObjectName("SubtleText")
-            meta_lbl.setWordWrap(True)
-            cl.addWidget(meta_lbl)
+            # 精致胶囊指标行
+            chips_row = QHBoxLayout()
+            chips_row.setSpacing(8)
+            chips_row.addWidget(make_meta_chip(f"⏱ 已运行 {_format_duration(g.time_used_seconds)}"))
+            tok_txt = f"🔢 {g.tokens_used:,}" + (f" / {g.token_budget:,}" if g.token_budget else " Tokens")
+            chips_row.addWidget(make_meta_chip(tok_txt))
+            if g.cwd:
+                short_cwd = g.cwd if len(g.cwd) <= 44 else "…" + g.cwd[-42:]
+                cwd_chip = make_meta_chip(f"📁 {short_cwd}")
+                cwd_chip.setToolTip(g.cwd)
+                chips_row.addWidget(cwd_chip)
+            chips_row.addStretch(1)
+            cl.addLayout(chips_row)
 
-            if g.pending_human_action is not None:
+            if g.status == GoalStatus.PAUSED:
+                paused_note = QLabel("ℹ️ 该会话处于手动暂停（paused）状态，程序绝不会主动启动或点击它。")
+                paused_note.setObjectName("SubtleText")
+                paused_note.setWordWrap(True)
+                cl.addWidget(paused_note)
+
+            if is_watched and g.pending_human_action is not None:
                 alert_box = QFrame()
                 alert_box.setObjectName("AlertBox")
                 al = QVBoxLayout(alert_box)
-                al.setContentsMargins(12, 8, 12, 8)
+                al.setContentsMargins(12, 9, 12, 9)
                 al_lbl = QLabel(f"🔴 {g.pending_human_action.title}：{g.pending_human_action.detail}")
                 al_lbl.setWordWrap(True)
                 al_lbl.setStyleSheet("color: #991b1b; font-weight: 600; font-size: 12.5px;")
@@ -762,23 +996,26 @@ class MainWindow(QMainWindow):
                 qbox = QFrame()
                 qbox.setObjectName("QuotaBox")
                 ql = QVBoxLayout(qbox)
-                ql.setContentsMargins(12, 8, 12, 8)
-                cd_text = (
-                    f"⏳ 额度不足暂停中 · {_format_countdown(self._quota.next_reset_unix)}，恢复后将自动点击继续"
-                    if self._quota and self._quota.next_reset_unix
-                    else "⏳ 额度不足暂停中，后台正在持续监测额度重置时间…"
-                )
+                ql.setContentsMargins(12, 9, 12, 9)
+                if is_watched:
+                    cd_text = (
+                        f"⏳ 额度不足暂停中 · {_format_countdown(self._quota.next_reset_unix)}，恢复后将自动点击继续"
+                        if self._quota and self._quota.next_reset_unix
+                        else "⏳ 额度不足暂停中，后台正在持续监测额度重置时间…"
+                    )
+                else:
+                    cd_text = "⏸ 该会话因额度不足暂停，但尚未开启「守护此任务」，程序不会自动恢复它。"
                 cd_lbl = QLabel(cd_text)
-                cd_lbl.setObjectName("CountdownLabel")
+                cd_lbl.setObjectName("CountdownLabel" if is_watched else "")
                 cd_lbl.setWordWrap(True)
                 cd_lbl.setStyleSheet("color: #92400e; font-weight: 600; font-size: 12.5px;")
                 ql.addWidget(cd_lbl)
                 cl.addWidget(qbox)
 
-            if g.status in (GoalStatus.USAGE_LIMITED, GoalStatus.PAUSED, GoalStatus.BLOCKED):
+            if is_watched and g.status == GoalStatus.USAGE_LIMITED:
                 btn_row = QHBoxLayout()
-                resume_btn = QPushButton("▶ 立即唤醒并点击 Start / 恢复继续")
-                resume_btn.setObjectName("WarningBtn" if g.status == GoalStatus.USAGE_LIMITED else "PrimaryBtn")
+                resume_btn = QPushButton("▶ 立即测试点击 Start / 恢复继续")
+                resume_btn.setObjectName("WarningBtn")
                 tid = g.thread_id
                 resume_btn.clicked.connect(lambda _=False, t=tid: self._on_manual_resume(t))
                 btn_row.addWidget(resume_btn)
@@ -833,9 +1070,51 @@ class MainWindow(QMainWindow):
             self._append_log(f"⚠️ 测试邮件发送失败：{msg}")
             QMessageBox.warning(self, "测试邮件发送失败", msg)
 
+    def _on_goal_watch_toggled(self, thread_id: str, checked: bool) -> None:
+        watched = list(self._config.watched_thread_ids or [])
+        if checked and thread_id not in watched:
+            watched.append(thread_id)
+        elif not checked and thread_id in watched:
+            watched.remove(thread_id)
+        self._config.watched_thread_ids = watched
+        self._config_mgr.save(self._config)
+        self._service.update_config(self._config)
+        self._render_goal_cards()
+        self._update_top_banner()
+        self._append_log(
+            f"{'🛡️ 已加入守护名单' if checked else '已取消守护（彻底忽略）'}：会话 {thread_id[:8]}…"
+        )
+
+    def _on_hide_inactive_toggled(self, checked: bool) -> None:
+        self._config.hide_inactive_goals = checked
+        self._config_mgr.save(self._config)
+        self._render_goal_cards()
+
+    def _on_select_active_goals(self) -> None:
+        active_ids = [
+            g.thread_id
+            for g in self._goals
+            if g.status in (GoalStatus.ACTIVE, GoalStatus.BLOCKED, GoalStatus.USAGE_LIMITED)
+        ]
+        self._config.watched_thread_ids = active_ids
+        self._config_mgr.save(self._config)
+        self._service.update_config(self._config)
+        self._render_goal_cards()
+        self._update_top_banner()
+        self._append_log(f"🛡️ 已一键勾选 {len(active_ids)} 个活跃/受阻/限流任务，其余暂停历史会话均忽略。")
+
+    def _on_clear_watched_goals(self) -> None:
+        self._config.watched_thread_ids = []
+        self._config_mgr.save(self._config)
+        self._service.update_config(self._config)
+        self._render_goal_cards()
+        self._update_top_banner()
+        self._append_log("已清空全部守护勾选，当前不会对任何会话触发提醒或自动恢复。")
+
     def _on_save_config(self) -> None:
         email_cfg, _ = self._collect_email_config_from_ui()
         self._config.email = email_cfg
+        self._config.watch_mode = str(self.watch_mode_combo.currentData() or "selected")
         self._config.resume.auto_resume_enabled = self.auto_resume_chk.isChecked()
         self._config.resume.strategy = str(self.strategy_combo.currentData() or "hybrid")
         self._config.custom_codex_home = self.codex_home_edit.text().strip()
@@ -851,6 +1130,7 @@ class MainWindow(QMainWindow):
 
         self._config_mgr.save(self._config)
         self._service.update_config(self._config)
+        self._render_goal_cards()
         self._update_top_banner()
         self._append_log("💾 配置已保存并立即生效（授权码已通过 Windows DPAPI 加密存储）")
         QMessageBox.information(self, "保存成功", "你的全部设置已保存并立即生效！")
@@ -872,8 +1152,9 @@ class MainWindow(QMainWindow):
         env = self._service.environment
         dlg = ButtonCalibrationDialog(
             adapter=self._service.platform_adapter,
-            codex_exe=env.codex_exe,
+            codex_exe=env.codex_exe if env.codex_exe_runnable else "",
             desktop_app_exe=env.desktop_app_exe,
+            desktop_app_aumid=env.desktop_app_aumid,
             parent=self,
         )
         dlg.calibrated.connect(self._on_calibration_saved)
@@ -902,7 +1183,11 @@ class MainWindow(QMainWindow):
 
     def _on_test_wake_window(self) -> None:
         env = self._service.environment
-        ok, msg = self._service.platform_adapter.wake_codex_window(env.codex_exe, env.desktop_app_exe)
+        ok, msg = self._service.platform_adapter.wake_codex_window(
+            env.codex_exe if env.codex_exe_runnable else "",
+            env.desktop_app_exe,
+            env.desktop_app_aumid,
+        )
         self._append_log(f"🪟 窗口唤醒测试：{msg}")
         if ok:
             QMessageBox.information(self, "唤醒成功", msg)
