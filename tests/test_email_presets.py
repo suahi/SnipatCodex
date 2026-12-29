@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import smtplib
+import ssl
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from snipat_codex.config_manager import ConfigManager, decrypt_secret, encrypt_secret
 from snipat_codex.core.email_notifier import (
     EMAIL_PROVIDER_PRESETS,
+    EmailNotifier,
     render_alert_html,
     translate_smtp_error,
 )
-from snipat_codex.models import AppConfig, GoalSnapshot, GoalStatus
+from snipat_codex.models import AppConfig, EmailConfig, GoalSnapshot, GoalStatus
 
 
 class TestEmailAndConfig(unittest.TestCase):
@@ -72,6 +75,36 @@ class TestEmailAndConfig(unittest.TestCase):
         self.assertIn("WORK-PC-01", html_out)
         self.assertNotIn("<script>", html_out)
         self.assertIn("&lt;script&gt;", html_out)
+
+    def test_ssl_465_failure_auto_fallbacks_to_587_starttls(self) -> None:
+        cfg = EmailConfig(
+            enabled=True,
+            provider="qq",
+            smtp_host="smtp.qq.com",
+            smtp_port=465,
+            use_ssl=True,
+            use_starttls=False,
+            sender_email="u@qq.com",
+            recipient_email="u@qq.com",
+        )
+        calls: list[tuple[int, bool, bool, bool]] = []
+
+        def fake_send(**kwargs):
+            calls.append((kwargs["port"], kwargs["use_ssl"], kwargs["use_starttls"], kwargs["strict_tls"]))
+            if kwargs["port"] == 465:
+                raise ssl.SSLError("CERTIFICATE_VERIFY_FAILED")
+
+        notifier = EmailNotifier()
+        with patch("snipat_codex.core.email_notifier._smtp_send_once", side_effect=fake_send):
+            ok, msg = notifier.send_html_email(
+                cfg,
+                subject="test",
+                html_body="<p>hi</p>",
+                plaintext_password_override="dummy-auth-code",
+            )
+        self.assertTrue(ok)
+        self.assertIn("587/STARTTLS", msg)
+        self.assertEqual(calls, [(465, True, False, True), (587, False, True, True)])
 
 
 if __name__ == "__main__":

@@ -159,8 +159,64 @@ def translate_smtp_error(exc: Exception) -> str:
     if isinstance(exc, TimeoutError) or "timed out" in msg.lower():
         return "连接邮件服务器超时（12 秒）。如果正在使用 Gmail / Outlook，请检查网络代理设置或尝试切换国内邮箱（如 QQ/163）。"
     if isinstance(exc, ssl.SSLError):
-        return "SSL 加密握手失败：465 端口通常勾选 SSL，587 端口通常勾选 STARTTLS，请检查加密方式是否与端口匹配。"
+        return (
+            "SSL 加密握手失败（已自动尝试 465 SSL、587 STARTTLS 与兼容 TLS 均未连通）。\n"
+            "常见原因：当前电脑开启了代理 TUN 模式、杀毒软件邮件/HTTPS 扫描或公司防火墙拦截了外发 SMTP 端口。\n"
+            f"底层详情：{msg}"
+        )
     return f"邮件发送失败：{msg}"
+
+
+def _build_ssl_context(*, strict: bool = True) -> ssl.SSLContext:
+    """构建跨电脑高兼容 SSL 上下文：同时加载 Windows 系统证书与打包内置 certifi 根证书。"""
+    if strict:
+        ctx = ssl.create_default_context()
+        try:
+            import certifi  # type: ignore
+
+            cafile = certifi.where()
+            if cafile:
+                ctx.load_verify_locations(cafile=cafile)
+        except Exception:
+            pass
+    else:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        try:
+            ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
+        except Exception:
+            pass
+
+    ctx.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0)
+    return ctx
+
+
+def _smtp_send_once(
+    *,
+    host: str,
+    port: int,
+    use_ssl: bool,
+    use_starttls: bool,
+    sender: str,
+    password: str,
+    recipient: str,
+    raw_message: str,
+    strict_tls: bool,
+) -> None:
+    context = _build_ssl_context(strict=strict_tls)
+    if use_ssl:
+        with smtplib.SMTP_SSL(host, port, timeout=12, context=context) as server:
+            server.login(sender, password)
+            server.sendmail(sender, [recipient], raw_message)
+    else:
+        with smtplib.SMTP(host, port, timeout=12) as server:
+            server.ehlo()
+            if use_starttls:
+                server.starttls(context=context)
+                server.ehlo()
+            server.login(sender, password)
+            server.sendmail(sender, [recipient], raw_message)
 
 
 def render_alert_html(
@@ -275,24 +331,56 @@ class EmailNotifier:
             msg.attach(MIMEText(plain_body, "plain", "utf-8"))
         msg.attach(MIMEText(html_body, "html", "utf-8"))
 
-        try:
-            if email_cfg.use_ssl:
-                context = ssl.create_default_context()
-                with smtplib.SMTP_SSL(host, port, timeout=12, context=context) as server:
-                    server.login(sender, password)
-                    server.sendmail(sender, [recipient], msg.as_string())
-            else:
-                with smtplib.SMTP(host, port, timeout=12) as server:
-                    server.ehlo()
-                    if email_cfg.use_starttls:
-                        context = ssl.create_default_context()
-                        server.starttls(context=context)
-                        server.ehlo()
-                    server.login(sender, password)
-                    server.sendmail(sender, [recipient], msg.as_string())
-            return True, f"邮件已成功发送至 {recipient}"
-        except Exception as exc:
-            return False, translate_smtp_error(exc)
+        raw_message = msg.as_string()
+        # 构造自动降级尝试序列：
+        # 1. 首选用户配置（严格证书校验：系统根证书 + certifi）
+        # 2. 若 465 SSL 握手失败，自动尝试 587 STARTTLS（严格校验，绕过封锁/干扰 465 的代理与防火墙）
+        # 3. 若遇杀毒软件/网关 SSL 扫描或系统根证书异常，自动回退兼容 TLS（先原端口，再 587 STARTTLS）
+        attempts: list[tuple[int, bool, bool, bool, str]] = [
+            (port, email_cfg.use_ssl, email_cfg.use_starttls, True, f"{port}/{'SSL' if email_cfg.use_ssl else 'STARTTLS'}"),
+        ]
+        can_try_587 = email_cfg.use_ssl and port == 465 and host.lower() in (
+            "smtp.qq.com",
+            "smtp.exmail.qq.com",
+            "smtp.gmail.com",
+            "smtp.163.com",
+            "smtp.126.com",
+            "smtp.qiye.aliyun.com",
+            "smtp.aliyun.com",
+        )
+        if can_try_587:
+            attempts.append((587, False, True, True, "587/STARTTLS"))
+        attempts.append(
+            (port, email_cfg.use_ssl, email_cfg.use_starttls, False, f"{port}/兼容TLS")
+        )
+        if can_try_587:
+            attempts.append((587, False, True, False, "587/STARTTLS兼容TLS"))
+
+        last_exc: Exception | None = None
+        for idx, (try_port, try_ssl, try_tls, strict_tls, label) in enumerate(attempts):
+            try:
+                _smtp_send_once(
+                    host=host,
+                    port=try_port,
+                    use_ssl=try_ssl,
+                    use_starttls=try_tls,
+                    sender=sender,
+                    password=password,
+                    recipient=recipient,
+                    raw_message=raw_message,
+                    strict_tls=strict_tls,
+                )
+                suffix = f"（已自动切换 {label} 通道）" if idx > 0 else ""
+                return True, f"邮件已成功发送至 {recipient}{suffix}"
+            except smtplib.SMTPAuthenticationError as exc:
+                # 账号或授权码错误直接返回，无需继续换端口尝试
+                return False, translate_smtp_error(exc)
+            except Exception as exc:
+                last_exc = exc
+                continue
+
+        assert last_exc is not None
+        return False, translate_smtp_error(last_exc)
 
     def send_goal_alert(
         self,

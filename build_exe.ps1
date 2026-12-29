@@ -18,6 +18,8 @@ python -m PyInstaller `
     --exclude-module "tkinter" `
     --exclude-module "IPython" `
     --exclude-module "pytest" `
+    --collect-data "certifi" `
+    --hidden-import "certifi" `
     --hidden-import "comtypes" `
     --hidden-import "comtypes.client" `
     --hidden-import "comtypes.stream" `
